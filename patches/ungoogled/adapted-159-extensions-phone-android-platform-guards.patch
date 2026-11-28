@@ -50,3 +50,15 @@ index 8ce0b53..6942012 100644
  #else
    NOTREACHED();
  #endif
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/app/appmenu/AppMenuPropertiesDelegateImpl.java b/chrome/android/java/src/org/chromium/chrome/browser/app/appmenu/AppMenuPropertiesDelegateImpl.java
+--- a/chrome/android/java/src/org/chromium/chrome/browser/app/appmenu/AppMenuPropertiesDelegateImpl.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/app/appmenu/AppMenuPropertiesDelegateImpl.java
+@@ -1372,4 +1372,8 @@ public abstract class AppMenuPropertiesDelegateImpl implements AppMenuPropertiesDelegate {
+     protected boolean shouldShowExtensionsItem() {
++        // The extensions toolbar menu is only supported by the desktop Android UI.
++        if (!org.chromium.base.BuildConfig.IS_DESKTOP_ANDROID) {
++            return false;
++        }
+         Profile profile = getProfileFromTabModel();
+         return profile != null && ExtensionUi.isEnabled(profile);
+     }

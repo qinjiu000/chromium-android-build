@@ -230,10 +230,7 @@ index 0000000..dba8316
 +    PyConfig_InitIsolatedConfig(&config);
 +
 +    PyStatus status =
-+        PyConfig_SetBytesString(&config, &config.home, stdlib_dir.c_str());
-+    if (!PyStatus_Exception(status)) {
-+      status = PyConfig_SetBytesString(&config, &config.program_name, "chrome");
-+    }
++        PyConfig_SetBytesString(&config, &config.program_name, "chrome");
 +    if (!PyStatus_Exception(status)) {
 +      status =
 +          PyConfig_SetBytesString(&config, &config.base_executable, "chrome");
