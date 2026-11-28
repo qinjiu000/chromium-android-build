@@ -83,14 +83,12 @@ jobs:
       - name: Fetch pinned Chromium (fetch_chromium.sh)
         id: fetch
         timeout-minutes: 75
-        continue-on-error: true
         run: |
           set -o pipefail
           bash scripts/fetch_chromium.sh 2>&1 | tee verify-logs/10-fetch.log
 
       - name: Verify pinned tag (compact)
         id: tag
-        continue-on-error: true
         run: |
           set -o pipefail
           WS="$PWD/chromium"
@@ -110,7 +108,6 @@ jobs:
         id: patches
         if: ${{ always() && steps.fetch.outcome == 'success' && steps.tag.outcome == 'success' }}
         timeout-minutes: 40
-        continue-on-error: true
         run: |
           set -o pipefail
           {
@@ -166,7 +163,6 @@ jobs:
         id: launcher
         if: ${{ always() && steps.patches.outcome == 'success' }}
         timeout-minutes: 5
-        continue-on-error: true
         run: |
           set -o pipefail
           python3 "$GITHUB_WORKSPACE/scripts/check_launcher_theme.py" \
@@ -184,7 +180,6 @@ jobs:
         id: cpython
         if: ${{ always() && steps.fetch.outcome == 'success' && steps.tag.outcome == 'success' && steps.patches.outcome == 'success' }}
         timeout-minutes: 10
-        continue-on-error: true
         run: |
           set -o pipefail
           bash scripts/fetch_python.sh "$PWD/chromium/src" arm64-v8a 2>&1 | tee verify-logs/45-cpython.txt
@@ -200,7 +195,6 @@ jobs:
         id: gnargs
         if: ${{ always() && steps.fetch.outcome == 'success' && steps.tag.outcome == 'success' }}
         timeout-minutes: 20
-        continue-on-error: true
         run: |
           set -o pipefail
           {
@@ -227,7 +221,6 @@ jobs:
         id: lint
         if: ${{ always() && steps.patches.outcome == 'success' && steps.gnargs.outcome == 'success' }}
         timeout-minutes: 20
-        continue-on-error: true
         run: |
           set -euo pipefail
           {
