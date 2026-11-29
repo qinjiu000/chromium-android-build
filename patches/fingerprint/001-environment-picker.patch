@@ -40,7 +40,7 @@ new file mode 100644
 index 0000000..4258166
 --- /dev/null
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/environments/EnvironmentManager.java
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,245 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -201,7 +201,8 @@ index 0000000..4258166
 +
 +    /** Adds the current environment's user-data, cache, and seed command-line switches. */
 +    public static void applyEnvironmentSwitches(Context context) {
-+        StrictMode.ThreadPolicy oldPolicy = StrictMode.allowThreadDiskReadsWrites();
++        StrictMode.ThreadPolicy oldPolicy = StrictMode.allowThreadDiskReads();
++        StrictMode.allowThreadDiskWrites();
 +        try {
 +            Environment environment = getCurrentEnvironment(context);
 +            if (environment == null) environment = ensureDefaultEnvironment(context);
