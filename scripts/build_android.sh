@@ -133,6 +133,14 @@ echo "De-Google patches applied: $(grep -c . "$UNGOOGLED_DIR/series") patches"
 python3 "$ROOT/scripts/domain_substitution.py" "$WORKSPACE/src" ||
   { echo "FATAL: domain substitution failed" >&2; exit 3; }
 
+# The Web Store is a kept service, but hop6 proved substitution can kill it
+# silently (new store hosts rewritten to dead domains, every gate green,
+# grey "Add to Chrome" on the phone). Verify runs this check in simulation;
+# here it runs against the tree the real substitution just rewrote, and a
+# failure aborts the hop before hours of compilation build on a dead store.
+python3 "$ROOT/scripts/check_webstore_domains.py" "$WORKSPACE/src" --already-substituted ||
+  { echo "FATAL: Web Store domains did not survive domain substitution" >&2; exit 3; }
+
 # Fetch the CPython prebuilt (phase 3) into the tree — BEFORE gn gen, and
 # BEFORE the mtime normalization below so the fetched files also get the
 # fixed epoch. Idempotent: later hops reuse the transferred prebuilt dir.

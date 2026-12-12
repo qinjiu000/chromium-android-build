@@ -1,20 +1,26 @@
-name: Verify (no compile)
+name: Verify (shallow, no full compile)
 
 # =============================================================================
 # Cheap verification of repo-side changes (patch, Chromium pin, fetch/patch
-# tooling) WITHOUT compiling Chromium (~4.5 h per hop on a free runner).
+# tooling) WITHOUT the full Chromium build (~4.5 h per hop on a free runner).
 # Adapted from iNWEB-Browser's b001-verify.yml (separation of concerns).
 #
-#   fetch pinned tree (~10-15 min) -> tag verify -> patch apply/verify
-#   -> gn gen all three args files (development + release + official, gen only, no compile)
-#   -> extensions TypeScript lint (preprocess + eslint only, no C++ compile)
+#   fetch pinned tree -> tag verify -> patch apply/verify
+#   -> static checks (launcher themes, extensions phone, CPython bridge,
+#      Web Store domains)
+#   -> gn gen all three args files (development + release + official)
+#   -> extensions TypeScript lint (preprocess + eslint only)
+#   -> shallow Java compile (chrome_java + toolbar java, development out/)
 #
-# Total ~40-70 min, no APK, no C++ compile; the out/verify-* dirs are
-# throwaway gen output, discarded with the runner. Its PASS says the
-# chain's inputs are sound — including that all three GN args files are accepted
-# by the pinned tree's gn and that the extensions WebUI lint passes; it
-# says nothing about the C++ compile itself — the build-hop chain remains
-# the only evidence source for that.
+# Everything before the Java step measured 11-14 min total in recent runs;
+# the Java closure (Java + resources + host generators such as protoc, no
+# target native C++) is the new, unmeasured cost — see that step's comment.
+# No APK; the out/verify-* dirs are throwaway, discarded with the runner.
+# Its PASS says the chain's inputs are sound — including that all three GN
+# args files are accepted by the pinned tree's gn, that the extensions
+# WebUI lint passes, and that the patched Java compiles; it says nothing
+# about the target C++ compile, R8, or the APK — the build-hop chain
+# remains the only evidence source for those.
 #
 # The expensive chain (build-hop.yml) is dispatched ONLY deliberately, as
 # the continuation of the single resumable build — never by repo pushes.
@@ -56,7 +62,9 @@ jobs:
   verify:
     name: "verify"
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # 180, not the old 120: the shallow Java compile below is unmeasured
+    # on a free runner and gets a 120-minute step cap of its own.
+    timeout-minutes: 180
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -171,6 +179,42 @@ jobs:
             2>&1 | tee verify-logs/47-launcher.txt
           echo "LAUNCHER: PASS" | tee -a verify-logs/47-launcher.txt
 
+      # ---- stage: hop7 static checks (seconds, patched tree) ---------------
+      # Each check exists because the corresponding bug shipped green:
+      #   * check_extensions_phone.py — the phone toolbar had no extensions
+      #     stub, so the coordinator was always null and the menu click
+      #     crashed (hop4); also asserts no ToolbarTablet cast, no
+      #     IS_DESKTOP_ANDROID menu hiding, no assumeNonNull click path.
+      #   * check_cpython_bridge_source.py — BrowserBridge had no Java
+      #     callers and no keep annotations, so R8 shrank the whole class
+      #     out of the hop6 dex. Source only: it cannot prove what R8
+      #     keeps; the dex gate in build-hop.yml is the real gate.
+      #   * check_webstore_domains.py — domain substitution rewrote the new
+      #     Web Store hosts to dead domains (hop6 grey "Add to Chrome").
+      #     This job only dry-runs substitution, so the check runs its
+      #     --self-test first (a check tool must prove it can fail), then
+      #     the default in-memory simulation against the patched tree.
+      #     build_android.sh re-checks with --already-substituted after the
+      #     real substitution.
+      # Any non-zero exit fails the step and the job; no continue-on-error.
+      - name: Static checks (extensions phone, CPython bridge, Web Store domains)
+        id: staticchecks
+        if: ${{ always() && steps.patches.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          {
+            echo "--- check_extensions_phone.py ---"
+            python3 "$GITHUB_WORKSPACE/scripts/check_extensions_phone.py" "$PWD/chromium/src"
+            echo "--- check_cpython_bridge_source.py ---"
+            python3 "$GITHUB_WORKSPACE/scripts/check_cpython_bridge_source.py" "$PWD/chromium/src"
+            echo "--- check_webstore_domains.py --self-test ---"
+            python3 "$GITHUB_WORKSPACE/scripts/check_webstore_domains.py" --self-test
+            echo "--- check_webstore_domains.py (simulated substitution) ---"
+            python3 "$GITHUB_WORKSPACE/scripts/check_webstore_domains.py" "$PWD/chromium/src"
+            echo "STATIC-CHECKS: PASS"
+          } 2>&1 | tee verify-logs/48-static-checks.txt
+
       # ---- stage: CPython prebuilt fetch ------------------------------------
       # The cpython GN targets reference the unpacked files (android_assets
       # sources are existence-checked at gen time), so the fetch must run
@@ -230,16 +274,54 @@ jobs:
             echo "LINT: PASS"
           } 2>&1 | tee "$GITHUB_WORKSPACE/verify-logs/55-lint.txt"
 
+      # ---- stage: shallow Java compile (no target native, no APK) ----------
+      # Hop5 died in Java compilation hours into a heavy build; gn gen and
+      # the static checks cannot catch a bad import, type, or NullMarked
+      # error. chrome/android:chrome_java is the narrowest target that
+      # covers every patched Java file: ToolbarManager, ChromeTabbedActivity,
+      # BrowserBridge, CrashLogStore and the environment picker live in it,
+      # and its deps already include the toolbar java group (extensions
+      # toolbar impl included) and the desktop-site java. The toolbar
+      # target is listed explicitly anyway so the intent survives a deps
+      # reshuffle. Verified against the 159 tree: android_library deps are
+      # pattern-filtered to java/resource targets, so the closure is Java,
+      # aapt2 resources, and host generators (protoc for proto_java, mojom,
+      # grit, jni) — not the target native C++ build. JDK, clang, Android
+      # SDK and sysroot all come with the fetched tree, so install-build-deps
+      # is deliberately NOT run here; if a host generator turns out to need
+      # a system library, the failure will name it and only that gets
+      # installed. Cost is unmeasured on a free runner (the planned-edge
+      # count is logged first); -j 4, not the build chain's 6, because this
+      # job adds no swap and concurrent javac is the OOM risk. Resource
+      # *linking* (e.g. ?attr resolution in the new toolbar stub) happens
+      # at APK time and is still only proven by build-hop.
+      - name: Compile Java (chrome_java + toolbar, shallow)
+        id: java
+        if: ${{ always() && steps.patches.outcome == 'success' && steps.cpython.outcome == 'success' && steps.gnargs.outcome == 'success' }}
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          {
+            export PATH="$PWD/chromium/depot_tools:$PATH"
+            # Same belt-and-braces as build_android.sh: some Android Java
+            # steps hard-require AUTONINJA_BUILD_ID even under plain ninja.
+            export AUTONINJA_BUILD_ID="${AUTONINJA_BUILD_ID:-cab-verify-$$-$(date +%s)}"
+            cd chromium/src
+            echo "planned ninja edges: $(ninja -C out/verify-development -n chrome/android:chrome_java chrome/browser/ui/android/toolbar:java | wc -l)"
+            ninja -C out/verify-development -j 4 chrome/android:chrome_java chrome/browser/ui/android/toolbar:java
+            echo "JAVA: PASS"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/verify-logs/60-java.txt"
+
       - name: Verdict
         if: ${{ always() }}
         run: |
           {
             echo "event=${GITHUB_EVENT_NAME} chromium_tag=${CHROMIUM_TAG}"
-            grep -h "TAG:\|PATCHES:\|CPYTHON:\|GNARGS:\|LINT:\|LAUNCHER-THEME:" verify-logs/*.txt 2>/dev/null || echo "(no stage verdicts)"
-            echo "COMPILE: NONE (this job never compiles C++ — compile evidence lives in the build-hop chain only)"
+            grep -h "TAG:\|PATCHES:\|CPYTHON:\|GNARGS:\|LINT:\|LAUNCHER-THEME:\|STATIC-CHECKS:\|JAVA:" verify-logs/*.txt 2>/dev/null || echo "(no stage verdicts)"
+            echo "COMPILE: JAVA ONLY (no target C++, no R8, no APK — that evidence lives in the build-hop chain only)"
           } | tee verify-logs/99-verdict.txt
           cat verify-logs/99-verdict.txt >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ steps.fetch.outcome }}" != "success" ] || [ "${{ steps.tag.outcome }}" != "success" ] || [ "${{ steps.patches.outcome }}" != "success" ] || [ "${{ steps.cpython.outcome }}" != "success" ] || [ "${{ steps.gnargs.outcome }}" != "success" ] || [ "${{ steps.lint.outcome }}" != "success" ] || [ "${{ steps.launcher.outcome }}" != "success" ]; then
+          if [ "${{ steps.fetch.outcome }}" != "success" ] || [ "${{ steps.tag.outcome }}" != "success" ] || [ "${{ steps.patches.outcome }}" != "success" ] || [ "${{ steps.cpython.outcome }}" != "success" ] || [ "${{ steps.gnargs.outcome }}" != "success" ] || [ "${{ steps.lint.outcome }}" != "success" ] || [ "${{ steps.launcher.outcome }}" != "success" ] || [ "${{ steps.staticchecks.outcome }}" != "success" ] || [ "${{ steps.java.outcome }}" != "success" ]; then
             echo "VERIFY: FAILED (see stage verdicts above)"
             exit 1
           fi

@@ -1,5 +1,5 @@
 diff --git a/chrome/android/chrome_java_sources.gni b/chrome/android/chrome_java_sources.gni
-index 6ce6fe2..97e06b3 100644
+index 09cdd1e..9060732 100644
 --- a/chrome/android/chrome_java_sources.gni
 +++ b/chrome/android/chrome_java_sources.gni
 @@ -491,6 +491,7 @@ chrome_java_sources = [
@@ -11,7 +11,7 @@ index 6ce6fe2..97e06b3 100644
    "java/src/org/chromium/chrome/browser/crash/ChromeMinidumpUploadJobServiceImpl.java",
    "java/src/org/chromium/chrome/browser/crash/ChromeMinidumpUploaderDelegate.java",
 diff --git a/chrome/android/cpython/python_bridge.cc b/chrome/android/cpython/python_bridge.cc
-index dba8316..3dd05a8 100644
+index 8ea8f24..39a8fbd 100644
 --- a/chrome/android/cpython/python_bridge.cc
 +++ b/chrome/android/cpython/python_bridge.cc
 @@ -13,6 +13,7 @@
@@ -37,7 +37,7 @@ index dba8316..3dd05a8 100644
  
  std::string PythonStatusMessage(const char* operation, const PyStatus& status) {
    return std::string(operation) + ": "
-@@ -126,6 +135,320 @@ void RestoreRedirect(PyObject* sys_module,
+@@ -126,6 +135,322 @@ void RestoreRedirect(PyObject* sys_module,
    PyErr_Clear();
  }
  
@@ -291,57 +291,59 @@ index dba8316..3dd05a8 100644
 +  return PyModule_Create(&kBrowserModule);
 +}
 +
-+bool CacheBrowserBridge(JNIEnv* env) {
++// Returns an empty string on success, otherwise which lookup step failed.
++// The message reaches the Python console UI, so keep it specific: there is
++// no logcat channel on the test device.
++std::string CacheBrowserBridge(JNIEnv* env) {
++  // Only called from PythonBridge.initialize(), which is synchronized, so
++  // no lock is needed here. A retry after a later initialization failure
++  // must not replace (and leak) an already cached global ref.
++  if (g_browser_bridge_class) {
++    return std::string();
++  }
++
 +  JavaVM* jvm = nullptr;
 +  if (env->GetJavaVM(&jvm) != JNI_OK || !jvm) {
-+    LOG(ERROR) << "Unable to get JavaVM for CPython browser bridge";
-+    return false;
++    return "GetJavaVM failed";
 +  }
 +
 +  jclass local_class =
 +      env->FindClass("org/chromium/chrome/browser/cpython/BrowserBridge");
 +  if (env->ExceptionCheck() || !local_class) {
 +    env->ExceptionClear();
-+    LOG(ERROR) << "Unable to find BrowserBridge class";
-+    return false;
++    return "FindClass BrowserBridge failed (class shrunk or renamed by R8?)";
 +  }
 +  jclass global_class = static_cast<jclass>(env->NewGlobalRef(local_class));
 +  env->DeleteLocalRef(local_class);
 +  if (env->ExceptionCheck() || !global_class) {
 +    env->ExceptionClear();
-+    LOG(ERROR) << "Unable to retain BrowserBridge class";
-+    return false;
++    return "NewGlobalRef BrowserBridge failed";
 +  }
 +
-+  auto get_method = [env, global_class](const char* name,
-+                                        const char* signature) -> jmethodID {
++  std::string method_error;
++  auto get_method = [&](const char* name, const char* signature) -> jmethodID {
++    if (!method_error.empty()) {
++      return nullptr;  // Keep the first failure.
++    }
 +    jmethodID method = env->GetStaticMethodID(global_class, name, signature);
-+    if (env->ExceptionCheck()) {
++    if (env->ExceptionCheck() || !method) {
 +      env->ExceptionClear();
++      method_error = std::string("GetStaticMethodID BrowserBridge.") + name +
++                     " " + signature + " failed";
 +      return nullptr;
 +    }
 +    return method;
 +  };
-+  jmethodID list_tabs =
-+      get_method("listTabs", "()Ljava/lang/String;");
-+  jmethodID current_tab =
-+      list_tabs ? get_method("currentTab", "()Ljava/lang/String;") : nullptr;
-+  jmethodID open_tab = current_tab
-+                           ? get_method("openTab", "(Ljava/lang/String;)I")
-+                           : nullptr;
-+  jmethodID close_tab = open_tab ? get_method("closeTab", "(I)Z") : nullptr;
-+  jmethodID navigate = close_tab
-+                           ? get_method("navigate", "(ILjava/lang/String;)Z")
-+                           : nullptr;
++  jmethodID list_tabs = get_method("listTabs", "()Ljava/lang/String;");
++  jmethodID current_tab = get_method("currentTab", "()Ljava/lang/String;");
++  jmethodID open_tab = get_method("openTab", "(Ljava/lang/String;)I");
++  jmethodID close_tab = get_method("closeTab", "(I)Z");
++  jmethodID navigate = get_method("navigate", "(ILjava/lang/String;)Z");
 +  jmethodID eval_js =
-+      navigate ? get_method("evalJs",
-+                            "(ILjava/lang/String;)Ljava/lang/String;")
-+               : nullptr;
-+  if (!list_tabs || !current_tab || !open_tab || !close_tab || !navigate ||
-+      !eval_js) {
++      get_method("evalJs", "(ILjava/lang/String;)Ljava/lang/String;");
++  if (!method_error.empty()) {
 +    env->DeleteGlobalRef(global_class);
-+    LOG(ERROR) << "Unable to cache BrowserBridge methods";
-+    return false;
++    return method_error;
 +  }
 +
 +  g_jvm = jvm;
@@ -352,13 +354,13 @@ index dba8316..3dd05a8 100644
 +  g_close_tab_method = close_tab;
 +  g_navigate_method = navigate;
 +  g_eval_js_method = eval_js;
-+  return true;
++  return std::string();
 +}
 +
  }  // namespace
  
  bool Initialize(const std::string& stdlib_dir,
-@@ -133,6 +456,12 @@ bool Initialize(const std::string& stdlib_dir,
+@@ -133,6 +458,12 @@ bool Initialize(const std::string& stdlib_dir,
                  const std::string& cache_dir) {
    std::call_once(g_initialize_once, [&]() {
      g_initialization_error.clear();
@@ -371,23 +373,25 @@ index dba8316..3dd05a8 100644
      mkdir(cache_dir.c_str(), 0700);
  
      PyConfig config;
-@@ -303,6 +632,10 @@ static base::android::ScopedJavaLocalRef<jstring> JNI_PythonBridge_NativeInitial
+@@ -300,6 +631,12 @@ static base::android::ScopedJavaLocalRef<jstring> JNI_PythonBridge_NativeInitial
      const base::android::JavaRef<jstring>& stdlib_dir,
      const base::android::JavaRef<jstring>& native_lib_dir,
      const base::android::JavaRef<jstring>& cache_dir) {
-+  if (!CacheBrowserBridge(env)) {
++  std::string bridge_error = CacheBrowserBridge(env);
++  if (!bridge_error.empty()) {
++    LOG(ERROR) << "Unable to cache BrowserBridge methods: " << bridge_error;
 +    return base::android::ConvertUTF8ToJavaString(
-+        env, "Unable to cache BrowserBridge methods");
++        env, "Unable to cache BrowserBridge methods: " + bridge_error);
 +  }
    std::string stdlib = base::android::ConvertJavaStringToUTF8(env, stdlib_dir);
    std::string native_lib =
        base::android::ConvertJavaStringToUTF8(env, native_lib_dir);
 diff --git a/chrome/android/java/src/org/chromium/chrome/browser/cpython/BrowserBridge.java b/chrome/android/java/src/org/chromium/chrome/browser/cpython/BrowserBridge.java
 new file mode 100644
-index 0000000..807f65b
+index 0000000..de8cde9
 --- /dev/null
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/cpython/BrowserBridge.java
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,319 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -401,6 +405,7 @@ index 0000000..807f65b
 +import org.chromium.base.ApplicationStatus;
 +import org.chromium.build.annotations.NullMarked;
 +import org.chromium.build.annotations.Nullable;
++import org.chromium.build.annotations.UsedByReflection;
 +import org.chromium.chrome.browser.ChromeTabbedActivity;
 +import org.chromium.chrome.browser.tab.Tab;
 +import org.chromium.chrome.browser.tab.TabLaunchType;
@@ -423,7 +428,12 @@ index 0000000..807f65b
 + *
 + * <p>Never call back into Python from UI-thread work: Python can hold the GIL while waiting for
 + * these calls, which would deadlock a UI-thread callback.
++ *
++ * <p>Kept by name for hand-written JNI: this class has no Java callers, only FindClass and
++ * GetStaticMethodID string lookups in python_bridge.cc, so R8 would otherwise shrink it away
++ * entirely (in hop6 the class was absent from the dex).
 + */
++@UsedByReflection("python_bridge.cc")
 +@NullMarked
 +public final class BrowserBridge {
 +    private static final long DEFAULT_TIMEOUT_SECONDS = 10;
@@ -432,6 +442,7 @@ index 0000000..807f65b
 +    private BrowserBridge() {}
 +
 +    /** Returns the normal tab model as a JSON array. */
++    @UsedByReflection("python_bridge.cc")
 +    public static String listTabs() {
 +        return runOnUiThread(
 +                () -> {
@@ -462,6 +473,7 @@ index 0000000..807f65b
 +    }
 +
 +    /** Returns the selected normal tab as JSON, or {@code "null"} if absent. */
++    @UsedByReflection("python_bridge.cc")
 +    public static String currentTab() {
 +        return runOnUiThread(
 +                () -> {
@@ -483,6 +495,7 @@ index 0000000..807f65b
 +    }
 +
 +    /** Opens a URL in a new normal tab and returns its tab id, or {@code -1}. */
++    @UsedByReflection("python_bridge.cc")
 +    public static int openTab(String url) {
 +        return runOnUiThread(
 +                () -> {
@@ -500,6 +513,7 @@ index 0000000..807f65b
 +    }
 +
 +    /** Closes the normal tab with {@code tabId}, returning whether it was found. */
++    @UsedByReflection("python_bridge.cc")
 +    public static boolean closeTab(int tabId) {
 +        return runOnUiThread(
 +                () -> {
@@ -519,6 +533,7 @@ index 0000000..807f65b
 +    }
 +
 +    /** Navigates the normal tab with {@code tabId}, returning whether it exists. */
++    @UsedByReflection("python_bridge.cc")
 +    public static boolean navigate(int tabId, String url) {
 +        return runOnUiThread(
 +                () -> {
@@ -537,6 +552,7 @@ index 0000000..807f65b
 +    }
 +
 +    /** Evaluates JavaScript in the normal tab; returns its JSON result or an error. */
++    @UsedByReflection("python_bridge.cc")
 +    public static String evalJs(int tabId, String script) {
 +        CountDownLatch latch = new CountDownLatch(1);
 +        AtomicReference<String> result =
@@ -627,7 +643,23 @@ index 0000000..807f65b
 +
 +    private static @Nullable ChromeTabbedActivity getForegroundActivity() {
 +        @Nullable Activity activity = ApplicationStatus.getLastTrackedFocusedActivity();
-+        return activity instanceof ChromeTabbedActivity ? (ChromeTabbedActivity) activity : null;
++        if (activity instanceof ChromeTabbedActivity
++                && !activity.isFinishing()
++                && !activity.isDestroyed()) {
++            return (ChromeTabbedActivity) activity;
++        }
++        // The Python console is its own launcher activity, so while it is in front the focused
++        // activity is never the browser. Fall back to any running browser window. The order of
++        // getRunningActivities() is unspecified, so with multiple windows this may not be the
++        // most recently used one; acceptable for the single-window phone case.
++        for (Activity running : ApplicationStatus.getRunningActivities()) {
++            if (running instanceof ChromeTabbedActivity
++                    && !running.isFinishing()
++                    && !running.isDestroyed()) {
++                return (ChromeTabbedActivity) running;
++            }
++        }
++        return null;
 +    }
 +
 +    private static TabModel getNormalModel(ChromeTabbedActivity activity) {

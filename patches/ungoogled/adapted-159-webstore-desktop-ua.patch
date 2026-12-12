@@ -1,0 +1,71 @@
+diff --git a/chrome/browser/content_settings/request_desktop_site_web_contents_observer_android.cc b/chrome/browser/content_settings/request_desktop_site_web_contents_observer_android.cc
+index 44347ae..a0965bb 100644
+--- a/chrome/browser/content_settings/request_desktop_site_web_contents_observer_android.cc
++++ b/chrome/browser/content_settings/request_desktop_site_web_contents_observer_android.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/content_settings/request_desktop_site_web_contents_observer_android.h"
+ 
+ #include <algorithm>
++#include <string_view>
+ 
+ #include "base/android/android_info.h"
+ #include "base/android/device_info.h"
+@@ -26,6 +27,7 @@
+ #include "content/public/common/content_features.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "ui/display/screen.h"
++#include "url/url_constants.h"
+ 
+ namespace rds_web_contents_observer {
+ // Keep in sync with UserAgentRequestType in tools/metrics/histograms/enums.xml.
+@@ -95,6 +97,22 @@ void RequestDesktopSiteWebContentsObserverAndroid::DidStartNavigation(
+       ShouldAllowOnExternalDisplay(is_global_setting);
+   desktop_mode |= should_allow_on_external_display;
+ 
++  // Chrome Web Store offers no install path under a mobile user agent,
++  // and this build enables extensions, so always request the desktop
++  // store. Forced here, after the window-setting block above (which can
++  // clear desktop_mode again on a phone-width window), and not written as
++  // a content setting: the mobile store has nothing to prefer. The Java
++  // half for browser-initiated navigations is in DesktopSiteUtils. Host
++  // literals are safe only while this file stays out of
++  // domain_substitution.list (scripts/check_webstore_domains.py gates it).
++  const std::string_view host = url.host();
++  const std::string_view path = url.path();
++  desktop_mode |=
++      url.SchemeIs(url::kHttpsScheme) &&
++      (host == "chromewebstore.google.com" ||
++       (host == "chrome.google.com" &&
++        (path == "/webstore" || base::StartsWith(path, "/webstore/"))));
++
+   // Override UA for renderer initiated navigation only. UA override for browser
+   // initiated navigation is handled on Java side. This is to workaround known
+   // issues crbug.com/40801643 and crbug.com/40799177.
+diff --git a/chrome/browser/ui/android/desktop_site/java/src/org/chromium/chrome/browser/desktop_site/DesktopSiteUtils.java b/chrome/browser/ui/android/desktop_site/java/src/org/chromium/chrome/browser/desktop_site/DesktopSiteUtils.java
+index 028311d..9ea2686 100644
+--- a/chrome/browser/ui/android/desktop_site/java/src/org/chromium/chrome/browser/desktop_site/DesktopSiteUtils.java
++++ b/chrome/browser/ui/android/desktop_site/java/src/org/chromium/chrome/browser/desktop_site/DesktopSiteUtils.java
+@@ -221,6 +221,23 @@ public class DesktopSiteUtils {
+             return true;
+         }
+ 
++        // Chrome Web Store offers no install path under a mobile user agent, and this build
++        // enables extensions, so always request the desktop store. Forced rather than written
++        // as a content setting: the mobile store has nothing to prefer. The C++ half for
++        // renderer-initiated navigations is in
++        // request_desktop_site_web_contents_observer_android.cc. Host literals are safe only
++        // while this file stays out of domain_substitution.list
++        // (scripts/check_webstore_domains.py gates it).
++        if (url != null && "https".equals(url.getScheme())) {
++            String host = url.getHost();
++            String path = url.getPath();
++            if ("chromewebstore.google.com".equals(host)
++                    || ("chrome.google.com".equals(host)
++                            && ("/webstore".equals(path) || path.startsWith("/webstore/")))) {
++                return true;
++            }
++        }
++
+         // If domain/global setting is enabled and window setting should not
+         // apply, override the user agent.
+         if (readRequestDesktopSiteContentSettings(profile, url)

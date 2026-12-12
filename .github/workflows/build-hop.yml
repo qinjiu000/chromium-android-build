@@ -447,6 +447,75 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # ---- R8 mapping: keep it with the APK it describes --------------------
+      # Chromium writes the mapping next to the final APK as
+      # <apk>.mapping (build/config/android/rules.gni:
+      # _proguard_mapping_path = "$_final_apk_path.mapping"), only when
+      # proguard is enabled — chrome_public_apk_tmpl.gni enables it when
+      # !is_java_debug, so development has none by design and only
+      # release/official upload here. Without this file, an obfuscated
+      # crash stack exported from the phone cannot be deobfuscated.
+      # if-no-files-found is warn, not error: a missing mapping is not a
+      # code failure and must not kill an otherwise good build; the dex
+      # gate step below also warns loudly by name. Uploaded BEFORE the
+      # gate so a gate failure still preserves APK + mapping for forensics.
+      - name: Upload R8 mapping artifact (release/official)
+        if: ${{ always() && steps.verdict.outputs.done == 'true' && inputs.build-type != 'development' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hop-mapping-${{ inputs.build-type }}-${{ github.run_number }}
+          path: chromium/src/out/${{ inputs.build-type }}/apks/*.apk.mapping
+          if-no-files-found: warn
+          retention-days: 30
+
+      # ---- dex gate: BrowserBridge must survive R8 ---------------------------
+      # Hop6 shipped green with the CPython BrowserBridge class shrunk out
+      # of the dex entirely (no Java callers, only hand-written JNI string
+      # lookups, no keep annotations); only the phone found it. This is the
+      # real gate the verify-time source check cannot be: it parses the
+      # built APK's dex class definitions and requires the class under its
+      # original name with all six static methods. Runs on every APK, after
+      # the APK/mapping uploads above so a failure preserves the evidence,
+      # and hard-fails the job — no continue-on-error. Development does not
+      # run R8, so its PASS is harmless but proves little; the variant is
+      # logged so release/official PASS is the signal that counts.
+      - name: Dex gate (BrowserBridge in every APK)
+        id: dexgate
+        if: ${{ always() && steps.verdict.outputs.done == 'true' }}
+        timeout-minutes: 10
+        run: |
+          set -uo pipefail
+          {
+            VARIANT="${{ inputs.build-type }}"
+            echo "DEX-GATE: variant=$VARIANT"
+            shopt -s nullglob
+            APKS=( "$PWD/chromium/src/out/$VARIANT/apks/"*.apk )
+            if [ "${#APKS[@]}" -eq 0 ]; then
+              echo "DEX-GATE: FAIL — verdict said done=true but no APK under out/$VARIANT/apks/"
+              exit 1
+            fi
+            STATUS=0
+            for apk in "${APKS[@]}"; do
+              echo "--- $apk (variant=$VARIANT) ---"
+              if ! python3 "$GITHUB_WORKSPACE/scripts/check_browser_bridge_dex.py" "$apk"; then
+                echo "DEX-GATE: FAIL for $apk (variant=$VARIANT)"
+                STATUS=1
+              fi
+              if [ -f "$apk.mapping" ]; then
+                ls -lh "$apk.mapping"
+              elif [ "$VARIANT" = "development" ]; then
+                echo "MAPPING: none for $apk (expected — development is java-debug, R8 does not run)"
+              else
+                echo "::warning::MAPPING MISSING: $apk.mapping not found for variant=$VARIANT — phone crash stacks from this APK cannot be deobfuscated"
+              fi
+            done
+            if [ "$STATUS" -ne 0 ]; then
+              echo "DEX-GATE: FAIL (variant=$VARIANT) — APK and mapping artifacts above are evidence, not a deliverable"
+              exit 1
+            fi
+            echo "DEX-GATE: PASS (variant=$VARIANT, ${#APKS[@]} APK(s))"
+          } 2>&1 | tee hop-logs/46-dex-gate.txt
+
       - name: Upload state part 00
         if: ${{ always() && steps.verdict.outputs.state != 'none' && steps.verdict.outputs.state != '' }}
         uses: actions/upload-artifact@v4
@@ -543,8 +612,10 @@ jobs:
             echo
             echo "## Next hop"
             echo
-            if [ "${{ steps.verdict.outputs.done }}" = "true" ]; then
-              echo "APK produced — the chain is complete. No further hop is dispatched."
+            if [ "${{ steps.verdict.outputs.done }}" = "true" ] && [ "${{ steps.dexgate.outcome }}" != "success" ]; then
+              echo "APK produced but the dex gate FAILED (see 46-dex-gate.txt) — the artifacts are evidence, not a deliverable. No further hop is dispatched."
+            elif [ "${{ steps.verdict.outputs.done }}" = "true" ]; then
+              echo "APK produced and the dex gate passed — the chain is complete. No further hop is dispatched."
             elif [ "${{ steps.verdict.outputs.state }}" != "none" ] && [ -n "${{ steps.verdict.outputs.state }}" ]; then
               if [ "${{ inputs.auto-chain }}" = "true" ] && [ "${{ inputs.probe-dryrun }}" != "true" ]; then
                 echo "Auto-chain is on: this hop dispatches hop $((${{ inputs.hop-index }} + 1)) itself with:"
@@ -559,7 +630,7 @@ jobs:
               echo "No resumable state from this hop — the chain stops here. Check the verdict above."
             fi
             echo
-            grep -E "^(APK|STATE|RESUME|TAG): " hop-logs/*.txt hop-logs/*.log 2>/dev/null | head -10 || true
+            grep -E "^(APK|STATE|RESUME|TAG|DEX-GATE|MAPPING): " hop-logs/*.txt hop-logs/*.log 2>/dev/null | head -10 || true
             tail -5 hop-logs/40-postbuild.txt 2>/dev/null || true
           } | tee hop-logs/99-summary.md
           cat hop-logs/99-summary.md >> "$GITHUB_STEP_SUMMARY"

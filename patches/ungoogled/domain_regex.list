@@ -11,6 +11,17 @@
 # Google sites the user still visits): youtube, ytimg, gmail, ggpht rules.
 # The google.com rule below adds negative lookbehinds for www./safebrowsing./
 # chrome. so the kept services' source-embedded URLs survive substitution.
+# WARNING (hop6 lesson, 2026-12-12): these regexes only exempt the LEGACY
+# store host chrome.google.com. The current Chrome Web Store
+# (chromewebstore.google.com), its CRX update endpoint
+# (clients2.google.com/service/update2/crx) and its API
+# (chromewebstore.googleapis.com) are still rewritten by the rules below.
+# They survive only because scripts/domain_substitution.py skips the files
+# that define them (WEBSTORE_EXEMPT_FILES: extensions/common/extension_urls.cc,
+# extension_urls.h, extensions/common/api/_api_features.json) -- deliberately
+# file-level, so no other clients2 endpoint comes back to life. Do not "fix"
+# the store by adding clients2./chromewebstore. lookbehinds here, and do not
+# drop the file exemption; scripts/check_webstore_domains.py gates both.
 # Note: substitution only rewrites domains hardcoded in Chromium's source
 # (service endpoints, default URLs). It does NOT affect URLs the user types
 # or clicks — visiting youtube.com/gmail.com in the browser is unaffected.

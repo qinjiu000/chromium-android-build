@@ -1,0 +1,294 @@
+diff --git a/chrome/android/chrome_java_sources.gni b/chrome/android/chrome_java_sources.gni
+index e8e76e1..966edf9 100644
+--- a/chrome/android/chrome_java_sources.gni
++++ b/chrome/android/chrome_java_sources.gni
+@@ -494,6 +494,7 @@ chrome_java_sources = [
+   "java/src/org/chromium/chrome/browser/crash/ChromeMinidumpUploadJobServiceImpl.java",
+   "java/src/org/chromium/chrome/browser/crash/ChromeMinidumpUploaderDelegate.java",
+   "java/src/org/chromium/chrome/browser/crash/ChromePureJavaExceptionReporter.java",
++  "java/src/org/chromium/chrome/browser/crash/CrashLogStore.java",
+   "java/src/org/chromium/chrome/browser/crash/CrashUploadCountStore.java",
+   "java/src/org/chromium/chrome/browser/crash/LogcatExtractionRunnable.java",
+   "java/src/org/chromium/chrome/browser/crash/MinidumpUploadServiceImpl.java",
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/ChromeApplicationImpl.java b/chrome/android/java/src/org/chromium/chrome/browser/ChromeApplicationImpl.java
+index 1ee4c2d..551ab1f 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/ChromeApplicationImpl.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/ChromeApplicationImpl.java
+@@ -20,6 +20,7 @@ import org.chromium.chrome.browser.app.tab_activity_glue.PopupCreatorImpl;
+ import org.chromium.chrome.browser.background_task_scheduler.ChromeBackgroundTaskFactory;
+ import org.chromium.chrome.browser.base.SplitCompatApplication;
+ import org.chromium.chrome.browser.crash.ChromePureJavaExceptionReporter;
++import org.chromium.chrome.browser.crash.CrashLogStore;
+ import org.chromium.chrome.browser.customtabs.CustomTabsConnection;
+ import org.chromium.chrome.browser.customtabs.PopupCreatorFactory;
+ import org.chromium.chrome.browser.flags.ChromeFeatureList;
+@@ -47,6 +48,7 @@ public class ChromeApplicationImpl extends SplitCompatApplication.Impl {
+     @Override
+     public void onCreate() {
+         super.onCreate();
++        CrashLogStore.install(getApplication());
+ 
+         // This Impl is only instantiated in the browser process; SplitChromeApplication uses the
+         // base Impl for all other processes so that the chrome split is never loaded there.
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/crash/CrashLogStore.java b/chrome/android/java/src/org/chromium/chrome/browser/crash/CrashLogStore.java
+new file mode 100644
+index 0000000..9d215f5
+--- /dev/null
++++ b/chrome/android/java/src/org/chromium/chrome/browser/crash/CrashLogStore.java
+@@ -0,0 +1,182 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.crash;
++
++import android.app.ActivityManager;
++import android.app.ApplicationExitInfo;
++import android.content.Context;
++import android.os.Build;
++
++import androidx.annotation.RequiresApi;
++
++import org.chromium.base.Log;
++import org.chromium.base.StrictModeContext;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.PrintWriter;
++import java.io.StringWriter;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++
++/** Stores the last uncaught Java exception in app-private storage for manual export. */
++@NullMarked
++public final class CrashLogStore {
++    private static final String TAG = "CrashLogStore";
++    private static final String CRASH_FILE = "last-java-crash.txt";
++    private static final String DIAGNOSTIC_FILE = "diagnostics.txt";
++    private static final int MAX_REPORT_CHARS = 100_000;
++    private static final int MAX_EXIT_REASONS = 10;
++
++    private CrashLogStore() {}
++
++    /** Wraps the current default handler; the previous handler always runs afterwards. */
++    public static void install(Context context) {
++        Context appContext = context.getApplicationContext();
++        Thread.@Nullable UncaughtExceptionHandler parent =
++                Thread.getDefaultUncaughtExceptionHandler();
++        Thread.setDefaultUncaughtExceptionHandler(
++                (thread, error) -> {
++                    try {
++                        writeCrash(appContext, thread, error);
++                    } catch (Throwable t) {
++                        logFailure("Failed to store crash log", t);
++                    } finally {
++                        // Do not catch around the parent: the chain ends in the runtime
++                        // handler that kills the process, and swallowing a failure in an
++                        // intermediate handler could leave a broken process alive.
++                        if (parent != null) {
++                            parent.uncaughtException(thread, error);
++                        }
++                    }
++                });
++    }
++
++    private static String timestamp(long timeMillis) {
++        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(timeMillis));
++    }
++
++    private static String timestamp() {
++        return timestamp(System.currentTimeMillis());
++    }
++
++    private static void writeCrash(Context context, Thread thread, Throwable error) {
++        StringWriter stack = new StringWriter();
++        error.printStackTrace(new PrintWriter(stack));
++        String text = timestamp() + " thread=" + thread.getName() + "\n" + stack;
++        try (StrictModeContext ignored = StrictModeContext.allowDiskWrites();
++                FileOutputStream out =
++                        new FileOutputStream(new File(context.getFilesDir(), CRASH_FILE))) {
++            out.write(text.getBytes(StandardCharsets.UTF_8));
++            out.getFD().sync();
++        } catch (IOException e) {
++            Log.e(TAG, "Failed to write crash log", e);
++        }
++    }
++
++    /** Appends a one-line diagnostic (e.g. a feature that failed to initialize). */
++    public static void logDiagnostic(Context context, String message) {
++        try (StrictModeContext ignored = StrictModeContext.allowDiskWrites();
++                FileOutputStream out =
++                        new FileOutputStream(
++                                new File(context.getFilesDir(), DIAGNOSTIC_FILE), true)) {
++            out.write((timestamp() + " " + message + "\n").getBytes(StandardCharsets.UTF_8));
++        } catch (IOException e) {
++            Log.e(TAG, "Failed to write diagnostic", e);
++        }
++    }
++
++    /** Builds the exportable report: last Java crash, diagnostics, and system exit reasons. */
++    public static String readReport(Context context) {
++        StringBuilder report = new StringBuilder();
++        try (StrictModeContext ignored = StrictModeContext.allowDiskReads()) {
++            appendFile(report, context, CRASH_FILE, "== last Java crash ==");
++            appendFile(report, context, DIAGNOSTIC_FILE, "== diagnostics ==");
++        }
++        appendExitReasons(report, context);
++        if (report.length() > MAX_REPORT_CHARS) {
++            return report.substring(0, MAX_REPORT_CHARS) + "\n[truncated]";
++        }
++        return report.toString();
++    }
++
++    private static void appendFile(
++            StringBuilder report, Context context, String fileName, String heading) {
++        report.append(heading).append('\n');
++        File file = new File(context.getFilesDir(), fileName);
++        try {
++            if (!file.isFile()) {
++                report.append("(none)\n");
++                return;
++            }
++            report.append(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
++            report.append('\n');
++        } catch (IOException | SecurityException e) {
++            Log.e(TAG, "Failed to read " + fileName, e);
++            report.append("(failed to read file: ")
++                    .append(e.getClass().getSimpleName())
++                    .append(")\n");
++        }
++    }
++
++    private static void appendExitReasons(StringBuilder report, Context context) {
++        report.append("== recent process exit reasons ==\n");
++        try {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
++                report.append("(available on Android 11 and later)\n");
++                return;
++            }
++            appendAvailableExitReasons(report, context);
++        } catch (RuntimeException e) {
++            Log.e(TAG, "Failed to read process exit reasons", e);
++            report.append("(failed to read exit reasons: ")
++                    .append(e.getClass().getSimpleName())
++                    .append(")\n");
++        }
++    }
++
++    @RequiresApi(Build.VERSION_CODES.R)
++    private static void appendAvailableExitReasons(StringBuilder report, Context context) {
++        ActivityManager activityManager =
++                (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
++        List<ApplicationExitInfo> exitReasons =
++                activityManager.getHistoricalProcessExitReasons(
++                        /* packageName= */ null, /* pid= */ 0, MAX_EXIT_REASONS);
++        if (exitReasons.isEmpty()) {
++            report.append("(none)\n");
++            return;
++        }
++        int count = Math.min(exitReasons.size(), MAX_EXIT_REASONS);
++        for (int i = 0; i < count; i++) {
++            ApplicationExitInfo exitInfo = exitReasons.get(i);
++            report.append("timestamp=")
++                    .append(timestamp(exitInfo.getTimestamp()))
++                    .append(" processName=")
++                    .append(String.valueOf(exitInfo.getProcessName()))
++                    .append(" reason=")
++                    .append(exitInfo.getReason())
++                    .append(" status=")
++                    .append(exitInfo.getStatus())
++                    .append(" description=")
++                    .append(String.valueOf(exitInfo.getDescription()))
++                    .append('\n');
++        }
++    }
++
++    private static void logFailure(String message, Throwable error) {
++        try {
++            Log.e(TAG, message, error);
++        } catch (Throwable ignored) {
++            // The uncaught exception wrapper must not replace the original exception.
++        }
++    }
++}
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/environments/EnvironmentPickerActivity.java b/chrome/android/java/src/org/chromium/chrome/browser/environments/EnvironmentPickerActivity.java
+index 8b01376..d2f1e24 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/environments/EnvironmentPickerActivity.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/environments/EnvironmentPickerActivity.java
+@@ -6,6 +6,8 @@ package org.chromium.chrome.browser.environments;
+ 
+ import android.app.Activity;
+ import android.app.AlertDialog;
++import android.content.ClipData;
++import android.content.ClipboardManager;
+ import android.content.Intent;
+ import android.os.Bundle;
+ import android.os.StrictMode;
+@@ -16,10 +18,13 @@ import android.widget.Button;
+ import android.widget.EditText;
+ import android.widget.LinearLayout;
+ import android.widget.ListView;
++import android.widget.ScrollView;
++import android.widget.TextView;
+ import android.widget.Toast;
+ 
+ import org.chromium.build.annotations.NullMarked;
+ import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.crash.CrashLogStore;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -53,6 +58,11 @@ public class EnvironmentPickerActivity extends Activity {
+         createButton.setOnClickListener(view -> showCreateForm());
+         layout.addView(createButton);
+ 
++        Button crashLogButton = new Button(this);
++        crashLogButton.setText("崩溃日志");
++        crashLogButton.setOnClickListener(view -> showCrashLog());
++        layout.addView(crashLogButton);
++
+         LinearLayout createForm = new LinearLayout(this);
+         createForm.setOrientation(LinearLayout.VERTICAL);
+         createForm.setVisibility(View.GONE);
+@@ -181,4 +191,34 @@ public class EnvironmentPickerActivity extends Activity {
+         }
+         adapter.notifyDataSetChanged();
+     }
++
++    private void showCrashLog() {
++        String report = CrashLogStore.readReport(this);
++        TextView textView = new TextView(this);
++        textView.setText(report);
++        textView.setTextIsSelectable(true);
++        ScrollView scrollView = new ScrollView(this);
++        scrollView.addView(textView);
++
++        new AlertDialog.Builder(this)
++                .setTitle("崩溃日志")
++                .setView(scrollView)
++                .setPositiveButton(
++                        "复制",
++                        (dialog, which) -> {
++                            ClipboardManager clipboard =
++                                    (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
++                            clipboard.setPrimaryClip(ClipData.newPlainText("崩溃日志", report));
++                        })
++                .setNeutralButton(
++                        "分享",
++                        (dialog, which) -> {
++                            Intent shareIntent = new Intent(Intent.ACTION_SEND);
++                            shareIntent.setType("text/plain");
++                            shareIntent.putExtra(Intent.EXTRA_TEXT, report);
++                            startActivity(Intent.createChooser(shareIntent, "分享崩溃日志"));
++                        })
++                .setNegativeButton("关闭", null)
++                .show();
++    }
+ }
